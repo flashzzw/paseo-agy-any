@@ -1,0 +1,37 @@
+{
+  "name": "paseo-agy-any",
+  "version": "0.1.0",
+  "description": "Paseo provider plugin that runs Antigravity ACP through AnyRouter using non-streaming Gemini requests.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "flashzzw",
+  "homepage": "https://github.com/flashzzw/paseo-agy-any#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flashzzw/paseo-agy-any.git"
+  },
+  "bugs": {
+    "url": "https://github.com/flashzzw/paseo-agy-any/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "agy",
+    "antigravity",
+    "anyrouter",
+    "gemini",
+    "acp"
+  ],
+  "scripts": {
+    "sync:gateway": "node server/sync-gateway.mjs",
+    "check:generated": "node server/sync-gateway.mjs --check",
+    "pretypecheck": "npm run sync:gateway",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.17.3",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

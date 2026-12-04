@@ -1,0 +1,28 @@
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Runtime data and local state
+runtime/
+.paseo/
+*.log
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+.secrets
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
