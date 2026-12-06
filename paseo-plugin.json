@@ -1,6 +1,6 @@
 {
   "id": "agy-any",
   "name": "agy·any",
-  "description": "Antigravity ACP with non-streaming AnyRouter requests",
-  "requirements": { "paseo": ">=0.18.1" }
+  "description": "Antigravity ACP via AnyRouter with non-streaming Gemini requests",
+  "requirements": { "paseo": ">=0.18.2" }
 }

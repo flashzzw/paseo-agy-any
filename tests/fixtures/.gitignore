@@ -1,0 +1,3 @@
+# Loopback-only TLS fixtures with a public test key.
+!localhost-cert.pem
+!localhost-key.pem
