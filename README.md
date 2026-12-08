@@ -2,6 +2,8 @@
 
 `agy·any` 是一个 Paseo provider 插件，在 Paseo 会话中运行 Antigravity CLI（`agy`），并通过 AnyRouter 调用 Gemini 模型。插件 ID 和 provider ID 均为 `agy-any`。
 
+功能范围、与 `paseo-model-sync` / `paseo-agy-magpie` 的职责划分，以及配置生效与验收方案，见[功能与边界重规划](docs/functional-boundaries-plan.md)。核心改动已在当前工作区实现，本地验证结果与待完成的端到端验收见该文档第 9 节。
+
 ## 架构
 
 **Unary Gateway** 是运行在 Paseo 插件服务端 Node 24 进程内的本地 TypeScript HTTP 网关。插件通过 `runAcpProvider({ command })` 直接启动 `agy acp`，为会话配置本地网关地址和凭证。网关把 AGY 的 `streamGenerateContent` 转为 AnyRouter 的非流式 `generateContent`，等待上游期间向 AGY 发送本地 SSE 心跳，收到完整结果后再返回给 AGY。
@@ -31,6 +33,10 @@ Paseo 会拉取仓库并提示信任插件。可用 `--ref <tag-or-commit>` 固�
 
 在 **Command Center** 中，`agy·any：打开设置` 进入配置页，`agy·any：测试连接` 进入诊断页并启动 Preflight Check。
 
+保存或恢复默认设置后，若 AGY 路径、默认权限、默认思考档位或模型清单发生变化，插件会单次刷新自身的 Paseo 目录并回读结果。界面分别显示“设置已保存”和目录更新状态；刷新失败可单独重试，已经保存的设置会保留。只改上游、代理、密钥路径、超时或心跳不触发目录发现。
+
+若 Paseo 的 `agy-any` provider 存在非空静态 `models` 覆盖，界面会提示检查；本插件不清理覆盖，也不写 `agents.providers.*`。跨 provider 的监听、定时或批量刷新由可选的 model-sync 负责。目录刷新不代表远程模型可调用，Preflight 仍需显式执行。
+
 ### Gateway Key File 与默认路径
 
 AnyRouter API key 以单行文本独立存储在 Paseo 主机的 **Gateway Key File** 中。插件保存时以 `0o600` 模式写入文件，通用设置文档仅记录密钥文件路径，界面仅回显掩码后的密钥。
@@ -41,6 +47,8 @@ AnyRouter API key 以单行文本独立存储在 Paseo 主机的 **Gateway Key F
 | Gateway Key File | `~/.config/paseo/agy-anyrouter.key` | `%LOCALAPPDATA%\Paseo\agy-any\anyrouter.key` |
 | 运行数据目录 | `~/.local/share/paseo/agy-any` | `%LOCALAPPDATA%\Paseo\agy-any` |
 | AGY 会话 Profile | `~/.local/share/paseo/agy-any/profile` | `%LOCALAPPDATA%\Paseo\agy-any\profile` |
+
+AGY 和密钥路径支持 `~`、`~/…`；Windows 也支持 `~\…`。`~user` 不会静默展开，需改为完整路径。
 
 ### 内置模型
 
@@ -57,7 +65,9 @@ Unary Gateway 将结构化脱敏的请求日志直接写到插件进程日志，
 
 ## 行为与协议不变量
 
-- **Thinking Policy** 在回合开始时冻结生效的思考档位。切换模型时，插件按目标模型支持的档位调整生效值，并保留原有偏好。例如，从支持 `xhigh` 的 Neon 切到最高支持 `high` 的 Carbon，再切回 Neon 时会恢复 `xhigh`。
+- **会话配置快照** 在新建或重新打开会话时固定模型集合、标签和允许思考档位。全局编辑或删模不改变已打开会话；恢复时原模型已删除会明确失败，需要重新选择。AGY 路径与默认权限也用于新建或重新打开的会话。连接复用期间，新目录查询和新会话使用更新后的 ACP 连接，旧会话继续使用原连接。
+- **Thinking Policy** 在回合开始时冻结有效思考档位，直到回合结束；全局配置和回合内偏好修改均不会改变该值。切换模型时，插件按会话快照中的目标模型能力调整下一回合的生效值，并保留原有偏好。例如，从支持 `xhigh` 的 Neon 切到最高支持 `high` 的 Carbon，再切回 Neon 时会恢复 `xhigh`。未知模型不会获得全部思考能力。
+- **网络设置** 在下一次 HTTP 请求读取上游地址、代理、凭据、超时和心跳间隔；在途请求保留开始时的参数。无效配置返回安全错误，修正配置后可继续使用网关。
 - **Thought Signature** 支持 `thoughtSignature` 和 `thought_signature` 双向转义。需转义的上游签名通过带版本的 Base64 封装写入 AGY 会话，后续发往上游时还原原值。
 - **Stream Error Frame** 保留 AGY 的流内错误契约。HTTP 200 SSE 响应头发出后若发生错误，网关写入裸 JSON 错误帧，省略 `data:` 前缀，然后中止分块响应，省略正常的结束标记 `0\r\n\r\n`。AGY 据此将回合标记为失败。
 

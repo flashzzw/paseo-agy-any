@@ -9,6 +9,7 @@ import type {
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
+  ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { ConfigReadiness, type ExecVersionAdapter } from "../server/config-readiness.ts";
 import { NodeGateway } from "../server/gateway.ts";
@@ -81,10 +82,10 @@ function providerFixture(context: TestContext, execAdapter?: ExecVersionAdapter)
   const emitAcp = (event: ProviderEvent) => {
     for (const listener of acpListeners) listener(event);
   };
-  const open = async (connection: ProviderConnection, sessionId: string, mode?: string) => {
+  const open = async (connection: ProviderConnection, sessionId: string, mode?: string, selection: Partial<Pick<ProviderSessionConfig, "model" | "thinkingOption">> = {}) => {
     await connection.send({
       type: "session.open", requestId: `${OPEN_REQUEST}-${sessionId}`, sessionId, history: "skip",
-      config: { cwd: homeDir, env: { SESSION_ENV: "fixture" }, mcpServers: {}, settings: {}, persist: false, mode },
+      config: { cwd: homeDir, env: { SESSION_ENV: "fixture" }, mcpServers: {}, settings: {}, persist: false, mode, ...selection },
     });
     const forwarded = acpInputs.at(-1);
     assert.equal(forwarded?.type, "session.open");
@@ -153,6 +154,32 @@ test("session.open injects isolated gateway credentials, profile and permission 
   assert.equal(new Set([first.env.AGY_LLM_GATEWAY_API_KEY, second.env.AGY_LLM_GATEWAY_API_KEY, fixture.gateway.defaultToken]).size, 3);
   assert.equal(await fixture.gatewayAuthStatus(first.env.AGY_LLM_GATEWAY_API_KEY), 400);
   assert.equal(await fixture.gatewayAuthStatus(second.env.AGY_LLM_GATEWAY_API_KEY), 400);
+});
+
+test("existing and reopened sessions use their own advertised model capabilities", async (context) => {
+  const fixture = providerFixture(context);
+  const connection = await fixture.connect();
+  const oldConfig = await fixture.open(connection, "old", undefined, { model: "gemini-4-neon", thinkingOption: "xhigh" });
+  fixture.opened("old");
+  fixture.setSettings({ defaultMode: "plan", models: [{ id: "custom", label: "New model", thinkingLevels: ["low"] }] });
+  const newConfig = await fixture.open(connection, "new");
+  assert.equal(oldConfig.env.AGY_LLM_GATEWAY_MODELS, "gemini-4-neon,gemini-4-carbon");
+  assert.equal(newConfig.env.AGY_LLM_GATEWAY_MODELS, "custom");
+  assert.equal(oldConfig.mode, "full-access");
+  assert.equal(newConfig.mode, "plan");
+  const transformer = fixture.acpOptions[0].transformers![0];
+  const oldSnapshot = { model: "gemini-4-neon", modes: [], thinkingOptions: [], models: [{ id: "gemini-4-neon", label: "Native" }] };
+  assert.equal(transformer.config!(oldSnapshot, { sessionId: "old" }).thinkingOption, "xhigh");
+  assert.equal(transformer.config!({ ...oldSnapshot, model: "custom", models: [{ id: "custom", label: "Native" }] }, { sessionId: "new" }).thinkingOption, "low");
+  assert.throws(() => transformer.config!(oldSnapshot, { sessionId: "new" }), /model.*unavailable/i);
+  fixture.emitAcp({ type: "session.closed", sessionId: "old" });
+  assert.equal(await fixture.gatewayAuthStatus(oldConfig.env.AGY_LLM_GATEWAY_API_KEY), 401);
+  const inputCount = fixture.acpInputs.length;
+  await assert.rejects(fixture.open(connection, "old", undefined, { model: "gemini-4-neon" }), /Select a configured model and reopen/);
+  assert.equal(fixture.acpInputs.length, inputCount);
+  const reopened = await fixture.open(connection, "old", undefined, { model: "custom", thinkingOption: "low" });
+  assert.equal(reopened.env.AGY_LLM_GATEWAY_MODELS, "custom");
+  assert.equal(reopened.mode, "plan");
 });
 
 test("the provider adds live session metrics and appends gateway metrics to completed turns", async (context) => {
@@ -232,6 +259,21 @@ test("session.close cancels the request immediately and revokes the token when A
   assert.equal(await fixture.gatewayAuthStatus(token), 401);
 });
 
+test("a failed session.close revokes credentials and allows reopening the same session", async (context) => {
+  const fixture = providerFixture(context);
+  const connection = await fixture.connect();
+  const sessionId = "failed-close";
+  const first = await fixture.open(connection, sessionId);
+  fixture.opened(sessionId);
+  fixture.emitAcp({ type: "session.ready", requestId: `${OPEN_REQUEST}-${sessionId}`, sessionId });
+  await connection.send({ type: "session.close", requestId: "close-failed", sessionId });
+  fixture.emitAcp({ type: "request.failed", requestId: "close-failed", error: { message: "fixture close failed" } });
+  assert.equal(await fixture.gatewayAuthStatus(first.env.AGY_LLM_GATEWAY_API_KEY), 401);
+  const reopened = await fixture.open(connection, sessionId);
+  assert.notEqual(reopened.env.AGY_LLM_GATEWAY_API_KEY, first.env.AGY_LLM_GATEWAY_API_KEY);
+  assert.equal(await fixture.gatewayAuthStatus(reopened.env.AGY_LLM_GATEWAY_API_KEY), 400);
+});
+
 test("request.failed revokes the pending open token and cancels its gateway request", async (context) => {
   const fixture = providerFixture(context);
   const connection = await fixture.connect();
@@ -240,6 +282,7 @@ test("request.failed revokes the pending open token and cancels its gateway requ
   const token = env.AGY_LLM_GATEWAY_API_KEY;
   const pending = await fixture.startGatewayRequest(token);
 
+  fixture.opened(sessionId);
   fixture.emitAcp({ type: "request.failed", requestId: `${OPEN_REQUEST}-${sessionId}`, error: { message: "fixture open failed" } });
   assert.equal(pending.signal.aborted, true);
   assert.ok(await pending.result instanceof Error);
@@ -285,6 +328,19 @@ test("catalog and installation use updated default commands after a settings cha
     status: "installed", version: "3.1.0",
   });
   assert.deepEqual(versionChecks, [{ command: effectivePath, signal }]);
+});
+
+test("a changed AGY path reaches new sessions without replacing their outer connection", async (context) => {
+  const fixture = providerFixture(context);
+  const connection = await fixture.connect();
+  await fixture.open(connection, "existing");
+  const originalCommand = fixture.acpOptions[0].command;
+  fixture.setSettings({ agyPath: "/fixture/updated-agy" });
+  await fixture.open(connection, "new-runtime");
+  assert.equal(fixture.acpOptions.length, 2);
+  assert.notDeepEqual(fixture.acpOptions[1].command, originalCommand);
+  assert.equal(fixture.acpOptions[1].command?.[0], "/fixture/updated-agy");
+  assert.equal(fixture.acpConnects[1].launch?.command, "/fixture/updated-agy");
 });
 
 test("the provider catalog key is stable as unrelated host environment changes", async (context) => {

@@ -54,6 +54,57 @@ test("explicit key paths leave the default credential untouched", (context) => {
   assert.equal(config.readApiKey().ok, true);
 });
 
+for (const platform of ["linux", "win32"] as const) {
+  test(`${platform} home-relative paths resolve consistently for AGY and key operations`, (context) => {
+    const homeDir = temporaryHome(context);
+    const binaryName = platform === "win32" ? "agy.exe" : "agy";
+    const binaryDir = join(homeDir, "bin");
+    mkdirSync(binaryDir);
+    const executable = join(binaryDir, binaryName);
+    writeFileSync(executable, "fixture", { mode: 0o700 });
+    const separator = platform === "win32" ? "\\" : "/";
+    const configuredKey = `~${separator}keys${separator}configured.key`;
+    const alternateKey = "~/keys/alternate.key";
+    const config = new ConfigReadiness({
+      homeDir, platform, env: {},
+      getSettings: () => PluginSettingsSchema.parse({
+        agyPath: `  ~${separator}bin${separator}${binaryName}  `,
+        keyFilePath: `  ${configuredKey}  `,
+      }),
+    });
+
+    assert.equal(config.resolvePaths().agyPath, executable);
+    assert.equal(config.resolvePaths().agySource, "setting");
+    assert.equal(config.buildAgyCommand()[0], executable);
+    const configuredPath = join(homeDir, "keys", "configured.key");
+    const alternatePath = join(homeDir, "keys", "alternate.key");
+    assert.equal(config.resolvePaths().keyFilePath, configuredPath);
+    assert.equal(config.saveApiKey("configured-fixture-key").ok, true);
+    assert.equal(readFileSync(configuredPath, "utf8"), "configured-fixture-key\n");
+    assert.equal(config.saveApiKey("alternate-fixture-key", ` ${alternateKey} `).keyStatus.path, alternatePath);
+    const alternateRead = config.readApiKey(alternateKey);
+    assert.equal(alternateRead.ok && alternateRead.key, "alternate-fixture-key");
+    assert.equal(config.clearApiKey(alternateKey).ok, true);
+    assert.equal(existsSync(alternatePath), false);
+    assert.equal(existsSync(configuredPath), true);
+    assert.equal(config.clearApiKey().ok, true);
+    assert.equal(existsSync(configuredPath), false);
+  });
+
+  test(`${platform} paths reject named-user tilde expansion without writing a file`, (context) => {
+    const homeDir = temporaryHome(context);
+    const defaults = new ConfigReadiness({ homeDir, platform, env: {}, getSettings: () => PluginSettingsSchema.parse({}) });
+    for (const configured of [{ agyPath: "~other/bin/agy" }, { keyFilePath: "~other/key" }]) {
+      const config = new ConfigReadiness({ homeDir, platform, env: {}, getSettings: () => PluginSettingsSchema.parse(configured) });
+      assert.throws(() => config.resolvePaths(), /home-relative|named.user/i);
+    }
+    assert.throws(() => defaults.readApiKey("~other/key"), /home-relative|named.user/i);
+    assert.throws(() => defaults.saveApiKey("fixture-key", "~other/key"), /home-relative|named.user/i);
+    assert.throws(() => defaults.clearApiKey("~other/key"), /home-relative|named.user/i);
+    assert.deepEqual(readdirSync(homeDir), []);
+  });
+}
+
 test("default profile location remains compatible and existing AGY settings are preserved", (context) => {
   const homeDir = temporaryHome(context);
   const config = new ConfigReadiness({ homeDir, env: {}, platform: "linux", getSettings: () => PluginSettingsSchema.parse({}) });

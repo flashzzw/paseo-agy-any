@@ -110,6 +110,23 @@ export class ConfigReadiness {
     return PluginSettingsSchema.parse(this.getSettings());
   }
 
+  private expandHomePath(value: string): string {
+    const path = value.trim();
+    if (path === "~") return this.homeDir;
+    if (path.startsWith("~/") || (this.platform === "win32" && path.startsWith("~\\"))) {
+      const segments = path.slice(2).split(this.platform === "win32" ? /[\\/]/ : /\//);
+      return join(this.homeDir, ...segments);
+    }
+    if (path.startsWith("~")) {
+      throw new Error("Use a home-relative path starting with ~/; named-user tilde paths are not supported.");
+    }
+    return path;
+  }
+
+  private resolveKeyPath(override?: string): string {
+    return override?.trim() ? this.expandHomePath(override) : this.resolvePaths().keyFilePath;
+  }
+
   private defaultRootDir(): string {
     if (this.platform === "win32") {
       const localAppData = this.env.LOCALAPPDATA ?? join(this.homeDir, "AppData", "Local");
@@ -182,11 +199,11 @@ export class ConfigReadiness {
   resolvePaths(settings = this.currentSettings()): ResolvedPaths {
     const rootDir = this.defaultRootDir();
     const profileDir = join(rootDir, "profile");
-    const keyFilePath = settings.keyFilePath.trim() || this.defaultKeyFilePath(rootDir);
+    const keyFilePath = this.expandHomePath(settings.keyFilePath) || this.defaultKeyFilePath(rootDir);
 
     let agyPath: string;
     let agySource: ResolvedPaths["agySource"];
-    const configuredAgy = settings.agyPath.trim();
+    const configuredAgy = this.expandHomePath(settings.agyPath);
     if (configuredAgy) {
       agyPath = configuredAgy;
       agySource = this.isExecutable(configuredAgy) ? "setting" : "missing";
@@ -248,8 +265,7 @@ export class ConfigReadiness {
   }
 
   readApiKey(keyPathOverride?: string): { ok: true; key: string; status: KeyStatus } | { ok: false; status: KeyStatus } {
-    const paths = this.resolvePaths();
-    const targetPath = keyPathOverride?.trim() || paths.keyFilePath;
+    const targetPath = this.resolveKeyPath(keyPathOverride);
     let raw: string;
     try {
       raw = this.fsAdapter.readFileSync(targetPath, "utf8");
@@ -292,8 +308,7 @@ export class ConfigReadiness {
   }
 
   saveApiKey(rawKey: string, keyPathOverride?: string): { ok: boolean; keyStatus: KeyStatus; error?: string } {
-    const paths = this.resolvePaths();
-    const targetPath = keyPathOverride?.trim() || paths.keyFilePath;
+    const targetPath = this.resolveKeyPath(keyPathOverride);
     const trimmed = stripBomAndTrim(rawKey);
     if (!isPrintableSingleLineKey(trimmed)) {
       return {
@@ -337,8 +352,7 @@ export class ConfigReadiness {
   }
 
   clearApiKey(keyPathOverride?: string): { ok: boolean; keyStatus: KeyStatus; error?: string } {
-    const paths = this.resolvePaths();
-    const targetPath = keyPathOverride?.trim() || paths.keyFilePath;
+    const targetPath = this.resolveKeyPath(keyPathOverride);
     try {
       this.fsAdapter.rmSync(targetPath, { force: true });
       return {

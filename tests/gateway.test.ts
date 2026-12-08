@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import { PluginSettingsSchema } from "../shared/contracts.ts";
+import { PluginSettingsSchema, type PluginSettingsValues } from "../shared/contracts.ts";
 import { ConfigReadiness } from "../server/config-readiness.ts";
 import { NodeGateway } from "../server/gateway.ts";
 import { RequestTelemetry } from "../server/telemetry.ts";
 import { ThinkingPolicy } from "../server/thinking-policy.ts";
-import type { UpstreamTransport } from "../server/upstream-transport.ts";
+import type { UpstreamRequestInput, UpstreamTransport } from "../server/upstream-transport.ts";
 
 const MODEL_PATH = "/v1beta/models/gemini-4-carbon:";
 const validBody = JSON.stringify({ candidates: [{ content: { parts: [{ text: "hello" }] } }] });
@@ -34,15 +34,23 @@ async function fixture(context: TestContext, options: {
   }));
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   context.after(() => new Promise<void>((resolve) => { upstream.close(() => resolve()); upstream.closeAllConnections(); }));
-  const settings = PluginSettingsSchema.parse({ upstreamBaseUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`, heartbeatIntervalSeconds: options.heartbeatIntervalSeconds ?? 1 });
-  const config = new ConfigReadiness({ homeDir: directory, env: {}, getSettings: () => settings });
+  let settings = PluginSettingsSchema.parse({ upstreamBaseUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`, heartbeatIntervalSeconds: options.heartbeatIntervalSeconds ?? 1 });
+  let settingsError: Error | null = null;
+  const config = new ConfigReadiness({ homeDir: directory, env: {}, getSettings: () => {
+    if (settingsError) throw settingsError;
+    return settings;
+  } });
   assert.equal(config.saveApiKey("fixture-upstream-key").ok, true);
   const telemetry = new RequestTelemetry({ sink: { info() {}, error() {} } });
   const thinking = new ThinkingPolicy(() => settings);
   const gateway = new NodeGateway({ config, telemetry, thinking, transport: options.transport });
   await gateway.start();
   context.after(() => gateway.close());
-  return { gateway, telemetry, thinking, requests };
+  return {
+    gateway, telemetry, thinking, requests, config,
+    setSettingsError(error: Error | null) { settingsError = error; },
+    updateSettings(update: Partial<PluginSettingsValues>) { settings = PluginSettingsSchema.parse({ ...settings, ...update }); },
+  };
 }
 
 function rawRequest(gateway: NodeGateway, path: string, body = "{}", token = gateway.defaultToken): Promise<Buffer> {
@@ -94,6 +102,130 @@ test("legacy unary HTTP errors preserve upstream status, exact bytes and retry h
   assert.equal(response.status, 524);
   assert.equal(await response.text(), "\nedge timed out\n");
   assert.equal(response.headers.get("retry-after"), "2");
+});
+
+test("invalid settings return a safe HTTP error and the gateway recovers after correction", { timeout: 3000 }, async (context) => {
+  const { gateway, telemetry, requests, setSettingsError } = await fixture(context);
+  setSettingsError(new Error("Invalid setting contains fixture-sensitive-value"));
+  const response = await fetch(`${gateway.url}${MODEL_PATH}streamGenerateContent?alt=sse`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${gateway.defaultToken}` },
+    body: "{}",
+  });
+  assert.equal(response.status, 503);
+  assert.match(response.headers.get("content-type") ?? "", /application\/json/);
+  const body = await response.text();
+  assert.equal(JSON.parse(body).error.code, 503);
+  assert.match(body, /configuration|settings/i);
+  assert.equal(body.includes("fixture-sensitive-value"), false);
+  assert.equal(requests.length, 0);
+  assert.equal(telemetry.getSnapshot().activeRequests.length, 0);
+
+  setSettingsError(null);
+  const recovered = await fetch(`${gateway.url}${MODEL_PATH}generateContent`, {
+    method: "POST", headers: { Authorization: `Bearer ${gateway.defaultToken}` }, body: "{}",
+  });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), JSON.parse(validBody));
+  assert.equal(requests.length, 1);
+});
+
+test("an unexpected request preparation failure returns a safe response without reaching upstream", { timeout: 3000 }, async (context) => {
+  const { gateway, telemetry, thinking, requests } = await fixture(context);
+  context.mock.method(thinking, "effectiveLevel", () => {
+    throw new Error("Unexpected failure with fixture-private-detail");
+  });
+  const response = await fetch(`${gateway.url}${MODEL_PATH}streamGenerateContent?alt=sse`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${gateway.defaultToken}` },
+    body: "{}",
+  });
+  assert.equal(response.status, 500);
+  const body = await response.text();
+  assert.equal(JSON.parse(body).error.code, 500);
+  assert.equal(body.includes("fixture-private-detail"), false);
+  assert.equal(requests.length, 0);
+  assert.equal(telemetry.getSnapshot().activeRequests.length, 0);
+});
+
+test("unknown models return a safe HTTP 400 without reaching upstream", { timeout: 3000 }, async (context) => {
+  const { gateway, telemetry, requests } = await fixture(context);
+  for (const action of ["generateContent", "streamGenerateContent?alt=sse"]) {
+    const response = await fetch(`${gateway.url}/v1beta/models/fixture-private-model:${action}`, {
+      method: "POST", headers: { Authorization: `Bearer ${gateway.defaultToken}` }, body: "{}",
+    });
+    assert.equal(response.status, 400);
+    assert.match(response.headers.get("content-type") ?? "", /application\/json/);
+    const body = await response.text();
+    assert.equal(JSON.parse(body).error.code, 400);
+    assert.match(body, /model is unavailable/);
+    assert.equal(body.includes("fixture-private-model"), false);
+  }
+  assert.equal(requests.length, 0);
+  assert.equal(telemetry.getSnapshot().activeRequests.length, 0);
+});
+
+test("removed models remain usable in an existing session but new sessions reject them", { timeout: 3000 }, async (context) => {
+  const { gateway, thinking, requests, updateSettings } = await fixture(context);
+  thinking.openSession("existing-session");
+  const existingToken = gateway.registerSessionToken("existing-session");
+  updateSettings({ models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", thinkingLevels: ["low"] }] });
+  const newToken = gateway.registerSessionToken("new-session");
+  const existing = await fetch(`${gateway.url}${MODEL_PATH}generateContent`, {
+    method: "POST", headers: { Authorization: `Bearer ${existingToken}` }, body: "{}",
+  });
+  assert.equal(existing.status, 200);
+  await existing.arrayBuffer();
+  assert.equal(JSON.parse(requests[0].body).generationConfig.thinkingConfig.thinkingLevel, "HIGH");
+  const newlyOpened = await fetch(`${gateway.url}${MODEL_PATH}generateContent`, {
+    method: "POST", headers: { Authorization: `Bearer ${newToken}` }, body: "{}",
+  });
+  assert.equal(newlyOpened.status, 400);
+  assert.match(await newlyOpened.text(), /model is unavailable/);
+  assert.equal(requests.length, 1);
+});
+
+test("network settings and credentials apply to the next request while in-flight requests retain their snapshot", { timeout: 3000 }, async (context) => {
+  const upstreamInputs: UpstreamRequestInput[] = [];
+  let markStarted!: () => void;
+  let finishFirst!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const firstPending = new Promise<void>((resolve) => { finishFirst = resolve; });
+  context.after(() => finishFirst());
+  const transport: UpstreamTransport = { send: async (input) => {
+    upstreamInputs.push(input);
+    if (upstreamInputs.length === 1) {
+      markStarted();
+      await firstPending;
+    }
+    return { status: 200, body: Buffer.from(validBody), headers: {}, contentType: "application/json", retryAfter: null, headersElapsedMs: 1 };
+  } };
+  const { gateway, config, telemetry, updateSettings } = await fixture(context, { transport });
+  updateSettings({ upstreamBaseUrl: "http://127.0.0.1:12340", proxyUrl: "http://127.0.0.1:12341", connectTimeoutSeconds: 10, requestTimeoutSeconds: 1800 });
+  const first = await fetch(`${gateway.url}${MODEL_PATH}streamGenerateContent?alt=sse`, {
+    method: "POST", headers: { Authorization: `Bearer ${gateway.defaultToken}` }, body: "{}",
+  });
+  await started;
+  const nextKeyPath = `${config.resolvePaths().keyFilePath}.next`;
+  assert.equal(config.saveApiKey("updated-fixture-key", nextKeyPath).ok, true);
+  updateSettings({ upstreamBaseUrl: "http://127.0.0.1:12342", proxyUrl: "http://127.0.0.1:12343", keyFilePath: nextKeyPath, connectTimeoutSeconds: 20, requestTimeoutSeconds: 60 });
+  const second = await fetch(`${gateway.url}${MODEL_PATH}generateContent`, {
+    method: "POST", headers: { Authorization: `Bearer ${gateway.defaultToken}` }, body: "{}",
+  });
+  assert.equal(second.status, 200);
+  await second.arrayBuffer();
+  assert.equal(telemetry.getSnapshot().activeRequests.length, 1);
+  assert.deepEqual(upstreamInputs.map((input) => ({
+    baseUrl: input.baseUrl, proxyUrl: input.proxyUrl, connectTimeoutMs: input.connectTimeoutMs,
+    requestTimeoutMs: input.requestTimeoutMs, authorization: input.headers.Authorization,
+    googleKey: input.headers["x-goog-api-key"], aborted: input.signal.aborted,
+  })), [
+    { baseUrl: "http://127.0.0.1:12340", proxyUrl: "http://127.0.0.1:12341", connectTimeoutMs: 10000, requestTimeoutMs: 1800000, authorization: "Bearer fixture-upstream-key", googleKey: "fixture-upstream-key", aborted: false },
+    { baseUrl: "http://127.0.0.1:12342", proxyUrl: "http://127.0.0.1:12343", connectTimeoutMs: 20000, requestTimeoutMs: 60000, authorization: "Bearer updated-fixture-key", googleKey: "updated-fixture-key", aborted: false },
+  ]);
+  finishFirst();
+  assert.match(await first.text(), /data: /);
+  assert.equal(telemetry.getSnapshot().activeRequests.length, 0);
 });
 
 test("legacy stream error retains status 524 and text in a bare JSON frame", async (context) => {

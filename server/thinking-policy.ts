@@ -1,7 +1,6 @@
 import type { AcpConfigChange, AcpConfigureContext, AcpContext, AcpTransformer } from "@getpaseo/plugin/server/acp";
 import type { ProviderCatalog, ProviderConfigState, ProviderModel, ProviderThinkingOption } from "@getpaseo/plugin/server/provider";
 import {
-  DEFAULT_MODEL_ID,
   THINKING_LEVEL_LABELS,
   THINKING_LEVEL_VALUES,
   type ModelEntry,
@@ -14,9 +13,23 @@ export interface ThinkingPolicyConfig {
 }
 
 interface SessionThinkingState {
+  config: ThinkingPolicyConfig;
   model: string;
   preferredLevel: ThinkingLevel;
   lockedTurnLevel: ThinkingLevel | null;
+}
+
+export class UnavailableModelError extends Error {
+  constructor() {
+    super("AnyRouter model is unavailable in this session's configuration. Select a configured model and reopen the session.");
+  }
+}
+
+function copyConfig(config: ThinkingPolicyConfig): ThinkingPolicyConfig {
+  return {
+    defaultThinkingLevel: config.defaultThinkingLevel,
+    models: config.models.map((model) => ({ ...model, thinkingLevels: [...model.thinkingLevels] })),
+  };
 }
 
 function isThinkingLevel(value: unknown): value is ThinkingLevel {
@@ -35,24 +48,21 @@ export class ThinkingPolicy {
     this.getConfig = getConfig;
   }
 
-  private findModel(modelId: string | null | undefined): ModelEntry | undefined {
-    if (!modelId) {
-      return undefined;
-    }
-    return this.getConfig().models.find((entry) => entry.id === modelId);
+  private findModel(modelId: string | null | undefined, config: ThinkingPolicyConfig): ModelEntry | undefined {
+    return config.models.find((entry) => entry.id === (modelId ?? config.models[0]?.id));
   }
 
-  allowedLevels(modelId?: string | null): readonly ThinkingLevel[] {
-    const entry = this.findModel(modelId);
-    return entry ? entry.thinkingLevels : THINKING_LEVEL_VALUES;
+  allowedLevels(modelId?: string | null, config = this.getConfig()): readonly ThinkingLevel[] {
+    return this.findModel(modelId, config)?.thinkingLevels ?? [];
   }
 
-  clampLevel(level: ThinkingLevel, modelId?: string | null): ThinkingLevel {
-    const allowed = this.allowedLevels(modelId);
+  clampLevel(level: ThinkingLevel, modelId?: string | null, config = this.getConfig()): ThinkingLevel {
+    const allowed = this.allowedLevels(modelId, config);
+    if (allowed.length === 0) throw new UnavailableModelError();
     if (allowed.includes(level)) {
       return level;
     }
-    const configuredDefault = this.getConfig().defaultThinkingLevel;
+    const configuredDefault = config.defaultThinkingLevel;
     if (allowed.includes(configuredDefault)) {
       return configuredDefault;
     }
@@ -60,17 +70,24 @@ export class ThinkingPolicy {
   }
 
   private ensureSession(sessionId: string): SessionThinkingState {
-    let state = this.sessions.get(sessionId);
-    if (!state) {
-      const config = this.getConfig();
-      state = {
-        model: config.models[0]?.id ?? DEFAULT_MODEL_ID,
-        preferredLevel: config.defaultThinkingLevel,
-        lockedTurnLevel: null,
-      };
-      this.sessions.set(sessionId, state);
+    if (!this.sessions.has(sessionId)) this.openSession(sessionId);
+    return this.sessions.get(sessionId)!;
+  }
+
+  openSession(sessionId: string, config = this.getConfig(), modelId?: string, thinkingOption?: string): void {
+    const snapshot = copyConfig(config);
+    const model = this.findModel(modelId, snapshot);
+    if (!model) throw new UnavailableModelError();
+    if (thinkingOption !== undefined && (!isThinkingLevel(thinkingOption) || !model.thinkingLevels.includes(thinkingOption))) {
+      throw new Error("Unsupported AnyRouter thinking level for the selected model. Select an available thinking level.");
     }
-    return state;
+    const state: SessionThinkingState = {
+      config: snapshot,
+      model: model.id,
+      preferredLevel: thinkingOption as ThinkingLevel | undefined ?? snapshot.defaultThinkingLevel,
+      lockedTurnLevel: null,
+    };
+    this.sessions.set(sessionId, state);
   }
 
   releaseSession(sessionId: string): void {
@@ -79,23 +96,24 @@ export class ThinkingPolicy {
 
   setSessionModel(sessionId: string, modelId: string): void {
     const state = this.ensureSession(sessionId);
+    if (!this.findModel(modelId, state.config)) throw new UnavailableModelError();
     state.model = modelId;
   }
 
   setPreferredLevel(sessionId: string, level: string): { ok: true; effectiveLevel: ThinkingLevel } | { ok: false; message: string } {
     const state = this.ensureSession(sessionId);
-    const allowed = this.allowedLevels(state.model);
+    const allowed = this.allowedLevels(state.model, state.config);
     if (!isThinkingLevel(level) || !allowed.includes(level)) {
       return { ok: false, message: `Unsupported AnyRouter thinking level: ${level}` };
     }
     state.preferredLevel = level;
-    return { ok: true, effectiveLevel: this.clampLevel(state.preferredLevel, state.model) };
+    return { ok: true, effectiveLevel: this.clampLevel(state.preferredLevel, state.model, state.config) };
   }
 
   /** Freeze the effective thinking level at the start of a user turn so mid-turn edits stay consistent. */
   beginTurn(sessionId: string): ThinkingLevel {
     const state = this.ensureSession(sessionId);
-    const effective = this.clampLevel(state.preferredLevel, state.model);
+    const effective = state.lockedTurnLevel ?? this.clampLevel(state.preferredLevel, state.model, state.config);
     state.lockedTurnLevel = effective;
     return effective;
   }
@@ -109,17 +127,19 @@ export class ThinkingPolicy {
 
   effectiveLevel(sessionId: string | null, modelOverride?: string | null): ThinkingLevel {
     if (!sessionId) {
-      return this.clampLevel(this.getConfig().defaultThinkingLevel, modelOverride);
+      const config = this.getConfig();
+      return this.clampLevel(config.defaultThinkingLevel, modelOverride, config);
     }
     const state = this.ensureSession(sessionId);
     const model = modelOverride ?? state.model;
-    const base = state.lockedTurnLevel ?? state.preferredLevel;
-    return this.clampLevel(base, model);
+    if (!this.findModel(model, state.config)) throw new UnavailableModelError();
+    return state.lockedTurnLevel ?? this.clampLevel(state.preferredLevel, model, state.config);
   }
 
-  thinkingOptionsForModel(modelId?: string | null): ProviderThinkingOption[] {
-    const allowed = this.allowedLevels(modelId);
-    const defaultOption = this.clampLevel(this.getConfig().defaultThinkingLevel, modelId);
+  thinkingOptionsForModel(modelId?: string | null, config = this.getConfig()): ProviderThinkingOption[] {
+    const allowed = this.allowedLevels(modelId, config);
+    if (allowed.length === 0) return [];
+    const defaultOption = this.clampLevel(config.defaultThinkingLevel, modelId, config);
     return allowed.map((level) => ({
       id: level,
       label: THINKING_LEVEL_LABELS[level],
@@ -127,10 +147,10 @@ export class ThinkingPolicy {
     }));
   }
 
-  decorateModel(model: ProviderModel): ProviderModel {
-    const entry = this.findModel(model.id);
-    const thinkingOptions = this.thinkingOptionsForModel(model.id);
-    const defaultThinkingOptionId = this.clampLevel(this.getConfig().defaultThinkingLevel, model.id);
+  decorateModel(model: ProviderModel, config = this.getConfig()): ProviderModel {
+    const entry = this.findModel(model.id, config);
+    const thinkingOptions = this.thinkingOptionsForModel(model.id, config);
+    const defaultThinkingOptionId = entry ? this.clampLevel(config.defaultThinkingLevel, model.id, config) : undefined;
     return {
       ...model,
       label: entry?.label ?? model.label,
@@ -139,16 +159,18 @@ export class ThinkingPolicy {
     };
   }
 
-  createAcpTransformer(): AcpTransformer {
+  createAcpTransformer(config = this.getConfig()): AcpTransformer {
+    const catalogConfig = copyConfig(config);
     return {
       discover: (catalog: ProviderCatalog): ProviderCatalog => {
-        const models = catalog.models.map((model) => this.decorateModel(model));
-        const defaultModel = catalog.defaultModel ?? models[0]?.id;
+        const models = catalog.models.filter((model) => this.findModel(model.id, catalogConfig)).map((model) => this.decorateModel(model, catalogConfig));
+        const defaultModel = models.find((model) => model.id === catalog.defaultModel)?.id ?? models[0]?.id;
         return {
           ...catalog,
           models,
-          thinkingOptions: this.thinkingOptionsForModel(defaultModel),
-          defaultThinkingOption: this.clampLevel(this.getConfig().defaultThinkingLevel, defaultModel),
+          defaultModel,
+          thinkingOptions: defaultModel ? this.thinkingOptionsForModel(defaultModel, catalogConfig) : [],
+          defaultThinkingOption: defaultModel ? this.clampLevel(catalogConfig.defaultThinkingLevel, defaultModel, catalogConfig) : undefined,
         };
       },
 
@@ -156,7 +178,7 @@ export class ThinkingPolicy {
         if (change.target === "thinking") {
           const state = this.ensureSession(context.sessionId);
           if (change.value === null) {
-            state.preferredLevel = this.getConfig().defaultThinkingLevel;
+            state.preferredLevel = state.config.defaultThinkingLevel;
             return "handled";
           }
           const result = this.setPreferredLevel(context.sessionId, change.value);
@@ -166,7 +188,11 @@ export class ThinkingPolicy {
           return "handled";
         }
         if (change.target === "model" && change.value) {
+          const state = this.ensureSession(context.sessionId);
+          if (!this.findModel(change.value, state.config)) throw new UnavailableModelError();
+          await context.apply(change);
           this.setSessionModel(context.sessionId, change.value);
+          return "handled";
         }
         return "pass";
       },
@@ -174,14 +200,14 @@ export class ThinkingPolicy {
       config: (snapshot: ProviderConfigState, context: AcpContext): ProviderConfigState => {
         const state = this.ensureSession(context.sessionId);
         if (snapshot.model) {
-          state.model = snapshot.model;
+          this.setSessionModel(context.sessionId, snapshot.model);
         }
         const activeModel = snapshot.model ?? state.model;
         return {
           ...snapshot,
-          models: snapshot.models.map((model) => this.decorateModel(model)),
-          thinkingOptions: this.thinkingOptionsForModel(activeModel),
-          thinkingOption: this.clampLevel(state.preferredLevel, activeModel),
+          models: snapshot.models.filter((model) => this.findModel(model.id, state.config)).map((model) => this.decorateModel(model, state.config)),
+          thinkingOptions: this.thinkingOptionsForModel(activeModel, state.config),
+          thinkingOption: this.clampLevel(state.preferredLevel, activeModel, state.config),
         };
       },
     };

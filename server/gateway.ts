@@ -9,7 +9,7 @@ import {
   rewriteIncomingRequest,
 } from "./protocol-codec.ts";
 import { classifyTransportError, type RequestTelemetry } from "./telemetry.ts";
-import type { ThinkingPolicy } from "./thinking-policy.ts";
+import { UnavailableModelError, type ThinkingPolicy } from "./thinking-policy.ts";
 import { createNodeUpstreamTransport, type UpstreamTransport } from "./upstream-transport.ts";
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
@@ -165,7 +165,21 @@ export class NodeGateway {
     this.fallbackToken = randomBytes(24).toString("base64url");
     this.tokens.set(this.fallbackToken, { sessionId: null });
     this.server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch((error: unknown) => {
+        const message = "AnyRouter gateway could not handle the request";
+        if (res.headersSent) {
+          if (String(res.getHeader("Content-Type")).startsWith("text/event-stream")) {
+            sendTruncatedStreamError(res, 500, "transport_error", undefined, message);
+          } else {
+            res.destroy();
+          }
+        } else if (error instanceof UnavailableModelError) {
+          sendJsonError(res, 400, "invalid_request", error.message);
+        } else {
+          sendJsonError(res, 500, "transport_error", message);
+        }
+        req.resume();
+      });
     });
   }
 
@@ -269,9 +283,18 @@ export class NodeGateway {
       return;
     }
 
-    const settings = this.config.currentSettings();
-    const paths = this.config.resolvePaths(settings);
-    const keyResult = this.config.readApiKey();
+    let settings: ReturnType<ConfigReadiness["currentSettings"]>;
+    let paths: ReturnType<ConfigReadiness["resolvePaths"]>;
+    let keyResult: ReturnType<ConfigReadiness["readApiKey"]>;
+    try {
+      settings = this.config.currentSettings();
+      paths = this.config.resolvePaths(settings);
+      keyResult = this.config.readApiKey(paths.keyFilePath);
+    } catch {
+      sendJsonError(res, 503, "invalid_request", "agy·any configuration is unavailable. Review the plugin settings before retrying.");
+      req.resume();
+      return;
+    }
     if (!keyResult.ok) {
       sendJsonError(
         res,

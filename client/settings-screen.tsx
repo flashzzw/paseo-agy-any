@@ -4,6 +4,7 @@ import { useMutation } from "@tanstack/react-query";
 import {
   type PluginSurfaceProps,
   type SettingsState,
+  usePaseo,
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
@@ -34,6 +35,7 @@ import {
   type ThinkingLevel,
 } from "../shared/contracts.ts";
 import type { ConnectionCheck, ConnectionCheckState } from "./connection-check.ts";
+import { createCatalogUpdate, type CatalogUpdate, type CatalogUpdateState } from "./catalog-update.ts";
 import { ModelEditor } from "./model-editor.tsx";
 import {
   InlineButton,
@@ -46,6 +48,62 @@ import {
 import { useDiagnostics } from "./use-diagnostics.ts";
 
 type ReadySettings = Extract<SettingsState<typeof PluginSettingsSchema>, { status: "ready" }>;
+
+const SETTINGS_EFFECT_HINT = "AGY 路径、默认权限和模型能力在新建或重新打开会话时生效；网络参数用于下一次请求。";
+
+function CatalogUpdateNotice({
+  theme,
+  state,
+  onRetry,
+}: Pick<PluginSurfaceProps, "theme"> & {
+  state: CatalogUpdateState;
+  onRetry(): void;
+}) {
+  if (state.persistence === "idle") return null;
+  const saved = state.persistence === "saved";
+  const prefix = state.intent === "reset" ? "默认设置已恢复" : "设置已保存";
+  const catalogLabel = state.catalog === "ready" && state.staticOverride === "present"
+    ? "目录存在静态覆盖"
+    : {
+      idle: "等待目录更新",
+      skipped: "本次无需刷新目录",
+      updating: "目录更新中",
+      ready: "目录刷新已完成",
+      failed: "目录未更新",
+    }[state.catalog];
+  const title = !saved
+    ? state.persistence === "saving" ? "正在保存设置" : "设置未保存"
+    : `${prefix} · ${catalogLabel}`;
+  const warning = state.persistence === "failed" || state.catalog === "failed" || (saved && (
+    state.staticOverride === "present" || (state.catalog === "ready" && state.staticOverride === "unknown")
+  ));
+  const overrideHint = state.staticOverride === "present"
+    ? "Paseo 的 agy-any 配置含静态 models，可能遮蔽本插件模型目录；请在 Paseo 或 model-sync 中检查。本插件不会改写该配置。"
+    : state.staticOverride === "unknown" && state.catalog === "ready"
+      ? "暂时无法检查静态模型覆盖，可重试确认。"
+      : "";
+  return (
+    <NoticeBanner
+      theme={theme}
+      tone={warning ? "warning" : state.busy ? "accent" : "success"}
+      icon={warning ? "AlertTriangle" : state.busy ? "RefreshCw" : "Check"}
+      title={title}
+      detail={saved
+        ? [state.catalogError, overrideHint, SETTINGS_EFFECT_HINT, "目录刷新与远程预检独立；上游连通性请使用「测试连接」。"].filter(Boolean).join(" ")
+        : state.saveError ?? "正在将设置保存到当前主机。"}
+      actions={saved && !state.busy && (state.catalog === "failed" || (state.catalog === "ready" && state.staticOverride === "unknown")) ? (
+        <InlineButton
+          theme={theme}
+          label="重试目录刷新"
+          icon="RefreshCw"
+          variant="secondary"
+          compact
+          onPress={onRetry}
+        />
+      ) : undefined}
+    />
+  );
+}
 
 interface SettingsDraft {
   revision: string;
@@ -292,6 +350,9 @@ function ReadinessSummaryCard({
 
         {check.result ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              上次手动远程预检
+            </Text>
             <StatusBadge
               theme={theme}
               label={`CLI ${check.result.agy.ok ? "正常" : "异常"}`}
@@ -349,6 +410,8 @@ function ReadinessSummaryCard({
 
 function SettingsEditor({
   settings,
+  catalogUpdate,
+  catalogState,
   data,
   refresh,
   theme,
@@ -361,6 +424,8 @@ function SettingsEditor({
   onOpenDiagnostics,
 }: Pick<PluginSurfaceProps, "theme" | "host" | "layout"> & {
   settings: ReadySettings;
+  catalogUpdate: CatalogUpdate;
+  catalogState: CatalogUpdateState;
   data?: DiagnosticsSnapshot;
   refresh(): Promise<unknown>;
   check: ConnectionCheckState;
@@ -449,6 +514,7 @@ function SettingsEditor({
   const fieldErrors = attemptedSave ? validation.fieldErrors : {};
 
   const save = async () => {
+    if (catalogUpdate.getSnapshot().busy) return;
     setAttemptedSave(true);
     if (!validation.parsed) {
       if (validation.hasAdvancedErrors && !advanced) {
@@ -456,31 +522,38 @@ function SettingsEditor({
       }
       return;
     }
-    if (await settings.save(validation.parsed, draft.revision)) {
+    const values = validation.parsed;
+    if (await catalogUpdate.write({
+      intent: "save",
+      before: settings.values,
+      after: values,
+      persist: () => settings.save(values, draft.revision),
+    })) {
       setDirty(false);
       setAttemptedSave(false);
       void refresh();
-      toast.show("设置已保存。启动项在新会话生效，网关参数立即用于后续请求。", {
-        variant: "success",
-      });
     }
   };
 
   const resetDefaults = async () => {
-    if (await settings.reset()) {
+    if (await catalogUpdate.write({
+      intent: "reset",
+      before: settings.values,
+      after: PluginSettingsSchema.parse({}),
+      persist: () => settings.reset(),
+    })) {
       setDirty(false);
       setAttemptedSave(false);
       setConfirmReset(false);
       setConfirmClearKey(false);
       setInputEpoch((epoch) => epoch + 1);
       void refresh();
-      toast.show("已恢复默认设置（独立密钥文件未受影响）。", { variant: "info" });
     }
   };
 
-  const busy = settings.saving || keyMutation.isPending || clearKeyMutation.isPending;
+  const busy = settings.saving || catalogState.busy || keyMutation.isPending || clearKeyMutation.isPending;
   const keyPathChanged = draft.keyFilePath.trim() !== settings.values.keyFilePath.trim();
-  const hasRevisionConflict = dirty && settings.revision !== draft.revision;
+  const hasRevisionConflict = dirty && !catalogState.busy && settings.revision !== draft.revision;
 
   const agySourceHint =
     data?.resolvedPaths.agySource === "path"
@@ -517,7 +590,7 @@ function SettingsEditor({
               ? "直接保存会触发版本冲突保护；建议放弃本地草稿以加载最新配置后重新修改。"
               : validation.summary && attemptedSave
                 ? validation.summary
-                : settings.saveError ?? "路径与默认模式在新会话生效，上游与超时参数用于后续请求。"
+                : catalogState.persistence === "failed" ? catalogState.saveError : SETTINGS_EFFECT_HINT
           }
           actions={
             <>
@@ -661,7 +734,7 @@ function SettingsEditor({
               hint={
                 draft.defaultMode === "full-access"
                   ? "注意：完整访问会自动批准全部工具调用，请仅在受信任的工作区启用；会话内仍可随时切换。"
-                  : "仅影响新会话的初始模式；会话中可随时调整。"
+                  : "用于新建或重新打开会话的初始模式；会话中可随时调整。"
               }
               value={draft.defaultMode}
               options={[
@@ -787,9 +860,9 @@ function SettingsEditor({
             hint={
               hasRevisionConflict
                 ? "检测到其他客户端修改了设置，请先放弃本地草稿以同步最新版本。"
-                : "路径与默认权限模式将在新会话生效，上游/代理/超时参数立即生效。"
+                : SETTINGS_EFFECT_HINT
             }
-            error={(attemptedSave ? validation.summary : null) ?? settings.saveError}
+            error={(attemptedSave ? validation.summary : null) ?? catalogState.saveError}
             actionLabel={settings.saving ? "保存中…" : "保存设置"}
             disabled={busy || !dirty}
             onPress={() => {
@@ -861,6 +934,13 @@ export function SettingsScreen({
   onOpenDiagnostics(): void;
 }) {
   const settings = useSettings(pluginSettings);
+  const paseo = usePaseo();
+  const [catalogUpdate] = useState(() => createCatalogUpdate(paseo));
+  const catalogState = useSyncExternalStore(
+    catalogUpdate.subscribe,
+    catalogUpdate.getSnapshot,
+    catalogUpdate.getSnapshot,
+  );
   const testConnection = useRpc(testConnectionRpc);
   const { query, refresh } = useDiagnostics(props.host.id);
   const check = useSyncExternalStore(
@@ -876,14 +956,22 @@ export function SettingsScreen({
   }, [check.result, refresh]);
 
   const [confirmInvalidReset, setConfirmInvalidReset] = useState(false);
+  const catalogNotice = (
+    <CatalogUpdateNotice
+      theme={props.theme}
+      state={catalogState}
+      onRetry={() => { void catalogUpdate.retry(); }}
+    />
+  );
 
   if (settings.status !== "ready") {
     return (
       <SettingsSection title="agy·any 设置">
+        {catalogNotice}
         <SettingsCard>
           <SettingsRow
             label={settings.status === "loading" ? "正在读取主机设置…" : "无法读取设置"}
-            error={settings.status === "loading" ? null : settings.error}
+            error={settings.status === "loading" ? null : "主机设置无法读取或校验未通过，请重试加载或检查设置。"}
             hint={
               settings.status === "invalid"
                 ? "已保留原有设置文件。可重试加载，或在确认后恢复默认配置（不会影响独立密钥文件）。"
@@ -894,7 +982,7 @@ export function SettingsScreen({
             <SettingsAction
               label="重新连接并读取设置"
               actionLabel="重试"
-              disabled={settings.saving}
+              disabled={settings.saving || catalogState.busy}
               onPress={() => {
                 void settings.reload();
               }}
@@ -908,7 +996,7 @@ export function SettingsScreen({
                   ? "确认后将覆盖当前无效设置文档并恢复为默认值；Gateway Key File 不受影响。"
                   : "仅当无法手动修复设置文件时使用。"
               }
-              error={settings.saveError}
+              error={catalogState.saveError}
             >
               {confirmInvalidReset ? (
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -918,9 +1006,14 @@ export function SettingsScreen({
                     icon="RotateCcw"
                     variant="danger"
                     compact
-                    disabled={settings.saving}
+                    disabled={settings.saving || catalogState.busy}
                     onPress={() => {
-                      void settings.reset().then((ok) => {
+                      void catalogUpdate.write({
+                        intent: "reset",
+                        before: null,
+                        after: PluginSettingsSchema.parse({}),
+                        persist: () => settings.reset(),
+                      }).then((ok) => {
                         if (ok) {
                           setConfirmInvalidReset(false);
                           void refresh();
@@ -933,7 +1026,7 @@ export function SettingsScreen({
                     label="取消"
                     variant="secondary"
                     compact
-                    disabled={settings.saving}
+                    disabled={settings.saving || catalogState.busy}
                     onPress={() => setConfirmInvalidReset(false)}
                   />
                 </View>
@@ -944,7 +1037,7 @@ export function SettingsScreen({
                   icon="RotateCcw"
                   variant="secondary"
                   compact
-                  disabled={settings.saving}
+                  disabled={settings.saving || catalogState.busy}
                   onPress={() => setConfirmInvalidReset(true)}
                 />
               )}
@@ -956,20 +1049,25 @@ export function SettingsScreen({
   }
 
   return (
-    <SettingsEditor
-      settings={settings}
-      data={query.data}
-      refresh={refresh}
-      theme={props.theme}
-      host={props.host}
-      layout={props.layout}
-      check={check}
-      loadingDiagnostics={query.isLoading}
-      diagnosticsError={query.error instanceof Error ? query.error.message : null}
-      onTest={() => {
-        void connectionCheck.run(() => testConnection({}));
-      }}
-      onOpenDiagnostics={onOpenDiagnostics}
-    />
+    <View style={{ gap: props.layout.compact ? 16 : 22 }}>
+      {catalogNotice}
+      <SettingsEditor
+        settings={settings}
+        catalogUpdate={catalogUpdate}
+        catalogState={catalogState}
+        data={query.data}
+        refresh={refresh}
+        theme={props.theme}
+        host={props.host}
+        layout={props.layout}
+        check={check}
+        loadingDiagnostics={query.isLoading}
+        diagnosticsError={query.error instanceof Error ? query.error.message : null}
+        onTest={() => {
+          void connectionCheck.run(() => testConnection({}));
+        }}
+        onOpenDiagnostics={onOpenDiagnostics}
+      />
+    </View>
   );
 }

@@ -5,8 +5,9 @@ import type {
   ProviderLaunch,
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
-import { PROVIDER_DESCRIPTION, PROVIDER_DOCS_URL, PROVIDER_ID, PROVIDER_LABEL, type RequestTrace } from "../shared/contracts.ts";
+import { PROVIDER_DESCRIPTION, PROVIDER_DOCS_URL, PROVIDER_ID, PROVIDER_LABEL, type PluginSettingsValues, type RequestTrace } from "../shared/contracts.ts";
 import type { ConfigReadiness } from "./config-readiness.ts";
+import { connectAcpRevisions } from "./acp-connections.ts";
 import type { NodeGateway } from "./gateway.ts";
 import { formatLiveSessionMetrics, formatTurnMetrics, type RequestTelemetry } from "./telemetry.ts";
 import type { ThinkingPolicy } from "./thinking-policy.ts";
@@ -36,8 +37,7 @@ export function createProvider({ config, gateway, thinking, telemetry, ready, cr
     };
   }
 
-  function gatewayEnvironment(token: string): Record<string, string> {
-    const settings = config.currentSettings();
+  function gatewayEnvironment(token: string, settings: PluginSettingsValues): Record<string, string> {
     return {
       GEMINI_HOME: config.ensureProfileInitialized(settings),
       AGY_LLM_GATEWAY_MODELS: settings.models.map((model) => model.id).join(","),
@@ -76,34 +76,41 @@ export function createProvider({ config, gateway, thinking, telemetry, ready, cr
       if (closed) throw new Error("agy·any provider has stopped");
       gatewayStart ??= gateway.start().catch((error) => { gatewayStart = undefined; throw error; });
       await gatewayStart;
-      const settings = config.currentSettings();
-      const launch = effectiveLaunch(request.launch);
-      const transformer = thinking.createAcpTransformer();
-      const acp = createAcpProvider({
-        id: PROVIDER_ID,
-        label: PROVIDER_LABEL,
-        command: [launch.command, ...launch.args],
-        transformers: [{
-          ...transformer,
-          async discover(catalog, context) {
-            const decorated = await transformer.discover!(catalog, context);
-            const defaultMode = config.currentSettings().defaultMode;
-            return { ...decorated, defaultMode: decorated.modes.some((mode) => mode.id === defaultMode) ? defaultMode : decorated.defaultMode };
+      const inner = await connectAcpRevisions(() => {
+        const settings = config.currentSettings();
+        const launch = effectiveLaunch(request.launch);
+        const env = request.launch?.env ?? Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+        return {
+          key: JSON.stringify({ command: launch.command, args: launch.args, models: settings.models, defaultMode: settings.defaultMode, defaultThinkingLevel: settings.defaultThinkingLevel }),
+          connect: () => {
+            const transformer = thinking.createAcpTransformer(settings);
+            const acp = createAcpProvider({
+              id: PROVIDER_ID,
+              label: PROVIDER_LABEL,
+              command: [launch.command, ...launch.args],
+              transformers: [{
+                ...transformer,
+                async discover(catalog, context) {
+                  const decorated = await transformer.discover!(catalog, context);
+                  const defaultMode = settings.defaultMode;
+                  return { ...decorated, defaultMode: decorated.modes.some((mode) => mode.id === defaultMode) ? defaultMode : decorated.defaultMode };
+                },
+              }],
+              acpOptions: {
+                perModelThinkingOptions: false,
+                waitForInitialCommands: true,
+                loadReplayQuietPeriodMs: 200,
+                autoAcceptMode: {
+                  nativeMode: "default",
+                  default: settings.defaultMode === "full-access",
+                  mode: { id: "full-access", label: "Full access", description: "Approve tool requests without asking.", icon: "ShieldOff", colorTier: "dangerous" },
+                },
+              },
+            });
+            return acp.connect({ ...request, launch: { ...launch, env: { ...env, ...gatewayEnvironment(gateway.defaultToken, settings) } } });
           },
-        }],
-        acpOptions: {
-          perModelThinkingOptions: false,
-          waitForInitialCommands: true,
-          loadReplayQuietPeriodMs: 200,
-          autoAcceptMode: {
-            nativeMode: "default",
-            default: settings.defaultMode === "full-access",
-            mode: { id: "full-access", label: "Full access", description: "Approve tool requests without asking.", icon: "ShieldOff", colorTier: "dangerous" },
-          },
-        },
+        };
       });
-      const env = request.launch?.env ?? Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const inner = await acp.connect({ ...request, launch: { ...launch, env: { ...env, ...gatewayEnvironment(gateway.defaultToken) } } });
       if (closed) {
         await inner.close();
         throw new Error("agy·any provider has stopped");
@@ -141,10 +148,10 @@ export function createProvider({ config, gateway, thinking, telemetry, ready, cr
       });
       const unsubscribeEvents = inner.onEvent((event) => {
         if (event.type === "session.opened") {
-          if (event.requestId) pendingOpens.delete(event.requestId);
           emit({ ...event, capabilities: [...new Set([...event.capabilities, ...(metricsEnabled ? ["session.metrics"] : [])])] });
           return;
         }
+        if (event.type === "session.ready" && event.requestId) pendingOpens.delete(event.requestId);
         if (event.type === "request.failed") {
           const sessionId = pendingOpens.get(event.requestId);
           if (sessionId) releaseSession(sessionId);
@@ -171,14 +178,16 @@ export function createProvider({ config, gateway, thinking, telemetry, ready, cr
           if (connectionClosed) throw new Error("agy·any connection has closed");
           if (input.type === "session.open") {
             if (tokens.has(input.sessionId)) throw new Error(`Session already exists: ${input.sessionId}`);
-            const token = gateway.registerSessionToken(input.sessionId);
-            tokens.set(input.sessionId, token);
-            pendingOpens.set(input.requestId, input.sessionId);
             try {
+              const sessionSettings = config.currentSettings();
+              thinking.openSession(input.sessionId, sessionSettings, input.config.model, input.config.thinkingOption);
+              const token = gateway.registerSessionToken(input.sessionId);
+              tokens.set(input.sessionId, token);
+              pendingOpens.set(input.requestId, input.sessionId);
               await inner.send({ ...input, config: {
                 ...input.config,
-                mode: input.config.mode ?? config.currentSettings().defaultMode,
-                env: { ...input.config.env, ...gatewayEnvironment(token) },
+                mode: input.config.mode ?? sessionSettings.defaultMode,
+                env: { ...input.config.env, ...gatewayEnvironment(token, sessionSettings) },
               } });
             } catch (error) {
               releaseSession(input.sessionId);
