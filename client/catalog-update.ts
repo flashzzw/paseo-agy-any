@@ -1,9 +1,9 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 import { PROVIDER_ID, type PluginSettingsValues } from "../shared/contracts.ts";
 
 export interface CatalogUpdateApi {
   config: { get(): Promise<{ config: { providers: Record<string, unknown> } }> };
-  providers: Pick<PaseoApi["providers"], "refresh" | "snapshot">;
+  providers: Pick<PluginPaseoApi["providers"], "refresh" | "snapshot">;
 }
 
 export interface CatalogUpdateState {
